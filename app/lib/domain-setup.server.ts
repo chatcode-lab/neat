@@ -12,7 +12,7 @@ import {
   type DomainCheck,
   forgetHeldHostname,
   hostnameDeleted,
-  letGoOfHostname,
+  letGoOfHostnames,
   orphanedHostnames,
   pruneDeletedHostnames,
   queueStaleHostname,
@@ -153,8 +153,8 @@ export async function checkDomain(record: DomainRecord, now: number, entitled: b
     await save({});
     return;
   }
-  // The claim's hostname goes on the list to delete as the claim lets go of it, in one transaction, so it is never left unlisted.
-  const letGo = async (error: string, stalled = false) => {
+  // The claim's hostname, and one this check made in its place, go on the list to delete as the claim lets go, in one transaction, so neither is left unlisted.
+  const letGo = async (error: string, { stalled = false, made }: { stalled?: boolean; made?: string | null } = {}) => {
     const changes = {
       checkedAt: now,
       status: "pending",
@@ -167,18 +167,15 @@ export async function checkDomain(record: DomainRecord, now: number, entitled: b
       stalledAt: stalled ? now : null,
       error,
     } as const;
-    if (!record.cfId) {
-      await save({ ...changes, cfId: null });
-      return;
-    }
-    await letGoOfHostname(env.DB, { ...record, cfId: record.cfId }, changes);
-    await releaseStale([record.cfId]);
+    const cfIds = [...new Set([record.cfId, made])].filter((cfId) => typeof cfId === "string");
+    await letGoOfHostnames(env.DB, record, cfIds, changes);
+    await releaseStale(cfIds);
   };
   /** Something that worked has stopped: a week later it is let go. */
   const lose = async (why: string, changes: DomainCheck = {}) => {
     const since = record.lostAt ?? now;
     if (since > now - LOST_SECONDS) return save({ ...changes, lostAt: since });
-    await letGo(why);
+    await letGo(why, { made: changes.cfId });
     return undefined;
   };
   if (!entitled) {
@@ -222,14 +219,15 @@ export async function checkDomain(record: DomainRecord, now: number, entitled: b
     } else if (record.status === "active") {
       saved = await lose("Cloudflare stopped serving the domain for a week, so it was let go. Check its DNS records, then connect it again.", made);
     } else if (registeredAt <= now - LOST_SECONDS) {
-      await letGo("Cloudflare saw no request for the domain reach neat.link within a week, so it was let go. Check its CNAME record, then check again.", true);
+      await letGo("Cloudflare saw no request for the domain reach neat.link within a week, so it was let go. Check its CNAME record, then check again.", { stalled: true });
     } else {
       saved = await save({ ...made, error: null });
     }
     // Disconnected, replaced, or given another hostname by a newer check
-    // while Cloudflare made or found this one: nothing may name it now, so
-    // it would stay billed. A claim that holds it keeps it.
-    if (saved === "gone") {
+    // while Cloudflare made or found this one, or the name turned out to be
+    // another site's: nothing may name it now, so it would stay billed. A
+    // claim that holds it keeps it.
+    if (saved === "gone" || saved === "taken") {
       await queueStaleHostname(env.DB, hostname.id, record.hostname, now);
       await releaseStale([hostname.id]);
     }

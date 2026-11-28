@@ -144,7 +144,9 @@ Cloudflare's resolver; a lookup that fails is "do not know", never "no".
   deleted, so none is made before the DNS points here, one that stops
   pointing here is deleted a week later, and one whose owner's plan ended
   is deleted at the next check. A hostname that no claim names any more (a
-  domain disconnected or replaced, also while a check was making it) goes
+  domain disconnected or replaced, also while a check was making it, or
+  one a check made but did not keep: it let the claim go, or the name was
+  another site's) goes
   into `stale_hostnames` in the same transaction that lets the claim go
   (for one let go, while the claim still has the code and the hostname the
   check found: a check writes only to the claim as it found it, so one

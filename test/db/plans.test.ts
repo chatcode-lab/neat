@@ -1331,6 +1331,85 @@ describe("own domains", () => {
     );
   });
 
+  it("delete the hostname a check made anew when that check lets the claim go", async () => {
+    const token = await user("ada");
+    await api(token, "POST", "sites", { handle: "adapage", published: true });
+    await grant("ada", "domains");
+    const siteId = (await siteByHandle(env.DB, "adapage"))!.id;
+    dns["ada-lovelace.com"] = godaddy;
+    dns["www.ada-lovelace.com"] = {};
+    let made = 1;
+    let removing = true;
+    await withSaas(
+      (_url, init) => {
+        if (init.method === "POST") return hostnameAnswer(`ch_${++made}`);
+        if (init.method === "DELETE" && removing) return Response.json({ success: true, result: {} });
+        return Response.json({ success: false, errors: [] }, { status: init.method === "DELETE" ? 503 : 404 });
+      },
+      async () => {
+        await api(token, "PUT", "sites/adapage/domain", { hostname: "www.ada-lovelace.com" });
+        const code = (await domainOf(env.DB, siteId))!.code;
+        dns["www.ada-lovelace.com"] = { CNAME: [`${code}.${env.DOMAIN_TARGET}.`] };
+        // Not working for over a week, and its hostname is gone from Cloudflare.
+        const lost = async (cfId: string | null) => {
+          await env.DB.prepare(`UPDATE domains SET status = 'active', cf_id = ?2, lost_at = ?3 WHERE site_id = ?1`).bind(siteId, cfId, NOW - 8 * 24 * 3600).run();
+          return (await domainOf(env.DB, siteId))!;
+        };
+        await checkDomain(await lost("ch_1"), NOW, true);
+        expect(await domainOf(env.DB, siteId)).toMatchObject({ status: "pending", cfId: null, lostAt: null });
+        expect(deletedAtCloudflare()).toEqual(["ch_1", "ch_2"]);
+
+        // One connected before custom hostnames were set up had none to replace.
+        await checkDomain(await lost(null), NOW, true);
+        expect(deletedAtCloudflare()).toEqual(["ch_1", "ch_2", "ch_3"]);
+
+        // Cloudflare cannot delete it now, and the owner disconnects at once: the hourly run still does.
+        removing = false;
+        await checkDomain(await lost("ch_1"), NOW, true);
+        await api(token, "DELETE", "sites/adapage/domain");
+        removing = true;
+        sent.length = 0;
+        await checkDomains(NOW);
+        expect(deletedAtCloudflare()).toContain("ch_4");
+        expect(await env.DB.prepare(`SELECT count(*) AS left FROM stale_hostnames WHERE deleted_at IS NULL`).first("left")).toBe(0);
+      },
+    );
+  });
+
+  it("delete the hostname a check made for a name another site turned out to have", async () => {
+    const [ada, bob] = [await user("ada"), await user("bob")];
+    await api(ada, "POST", "sites", { handle: "adapage", published: true });
+    await api(bob, "POST", "sites", { handle: "bobpage", published: true });
+    await grant("ada", "domains");
+    await grant("bob", "domains");
+    const siteId = async (handle: string) => (await siteByHandle(env.DB, handle))!.id;
+    dns["ada-lovelace.com"] = godaddy;
+    dns["www.ada-lovelace.com"] = {};
+    await withSaas(
+      (_url, init) =>
+        init.method === "GET"
+          ? Response.json({ success: false, errors: [] }, { status: 404 })
+          : Response.json({ success: true, result: { id: "ch_2", status: "active", ssl: { status: "active" } } }),
+      async () => {
+        await api(ada, "PUT", "sites/adapage/domain", { hostname: "www.ada-lovelace.com" });
+        await api(bob, "PUT", "sites/bobpage/domain", { hostname: "www.ada-lovelace.com" });
+        await env.DB.prepare(`UPDATE domains SET status = 'active', cf_id = 'ch_1' WHERE site_id = ?1`).bind(await siteId("adapage")).run();
+        const waiting = (await domainOf(env.DB, await siteId("bobpage")))!;
+        dns["www.ada-lovelace.com"] = { CNAME: [`${waiting.code}.${env.DOMAIN_TARGET}.`] };
+        await checkDomain(waiting, NOW, true, true);
+        expect((await domainOf(env.DB, waiting.siteId))!).toMatchObject({ status: "pending", cfId: null, error: "Another page is connected to this domain." });
+        expect(deletedAtCloudflare()).toEqual(["ch_2"]);
+        // One the other site holds stays.
+        sent.length = 0;
+        await env.DB.prepare(`UPDATE domains SET cf_id = 'ch_2' WHERE site_id = ?1`).bind(await siteId("adapage")).run();
+        await env.DB.prepare(`DELETE FROM stale_hostnames`).run();
+        await checkDomain((await domainOf(env.DB, waiting.siteId))!, NOW, true, true);
+        expect(deletedAtCloudflare()).toEqual([]);
+        expect(await env.DB.prepare(`SELECT count(*) AS left FROM stale_hostnames`).first("left")).toBe(0);
+      },
+    );
+  });
+
   it("connects a root domain at Cloudflare by its TXT record", async () => {
     const token = await user("ada");
     await api(token, "POST", "sites", { handle: "adapage", published: true });

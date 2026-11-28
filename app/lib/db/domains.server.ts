@@ -276,25 +276,28 @@ export async function saveDomainCheck(db: D1Database, claim: CheckedClaim, chang
 }
 
 /**
- * Lets a claim go of the custom hostname the check found it naming,
- * recording the check's result: the hostname goes on the list to delete at
- * Cloudflare in the same transaction that the claim stops naming it, so the
- * hourly cleanup never finds it neither listed nor named. "gone" when,
- * meanwhile, the claim was disconnected or replaced, or a newer check gave
- * it another hostname, which it keeps; the one found is listed all the same.
+ * Lets a claim go of its custom hostname, recording the check's result:
+ * the hostnames given (the one the check found it naming, and any it made
+ * in its place) go on the list to delete at Cloudflare in the same
+ * transaction that the claim stops naming one, so the hourly cleanup never
+ * finds one neither listed nor named. A claim that, meanwhile, was
+ * disconnected or replaced, or given another hostname by a newer check,
+ * stays as it is; the hostnames are listed all the same.
  */
-export async function letGoOfHostname(
+export async function letGoOfHostnames(
   db: D1Database,
-  claim: CheckedClaim & { cfId: string; hostname: string },
+  claim: CheckedClaim & { hostname: string },
+  cfIds: readonly string[],
   changes: DomainCheck & { checkedAt: number },
-): Promise<"saved" | "gone"> {
-  const [, saved] = await db.batch([
-    db
-      .prepare(`INSERT INTO stale_hostnames (cf_id, hostname, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING`)
-      .bind(claim.cfId, claim.hostname, changes.checkedAt),
+): Promise<void> {
+  await db.batch([
+    ...cfIds.map((cfId) =>
+      db
+        .prepare(`INSERT INTO stale_hostnames (cf_id, hostname, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING`)
+        .bind(cfId, claim.hostname, changes.checkedAt),
+    ),
     checkStatement(db, claim, { ...changes, cfId: null }),
   ]);
-  return saved!.meta.changes > 0 ? "saved" : "gone";
 }
 
 /** Deletes a site's claim; its custom hostname, as it is at that moment, goes on the list to delete at Cloudflare. */
