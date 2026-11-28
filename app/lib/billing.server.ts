@@ -10,8 +10,9 @@ import {
   endPending,
   finishCheckout,
   markRefunded,
-  noteWrite,
+  noteWrites,
   type PendingWork,
+  type RenewalWrite,
   purchaseExists,
   renewalWork,
   replaceCheckout,
@@ -336,13 +337,21 @@ async function refundDuplicate(session: CheckoutSession, subscription: Subscript
 
 /** Marks a yearly plan's renewal as turned off by neat.link for Pro for life, not by its owner. */
 const STOPPED_FOR = "stopped_for";
+/** Holds the idempotency key of the last renewal change neat.link made to a yearly plan, so a read shows whether one took effect. */
+const RENEWAL_CHANGE = "renewal_change";
 
 /** What neat.link changes about a yearly plan's renewal: off for Pro for life, or on again. */
 const RENEWAL_CHANGES = {
-  stop: { cancel_at_period_end: true, metadata: { [STOPPED_FOR]: "pro_life" } },
-  resume: { cancel_at_period_end: false, metadata: { [STOPPED_FOR]: "" } },
+  stop: { cancel_at_period_end: true, [STOPPED_FOR]: "pro_life" },
+  resume: { cancel_at_period_end: false, [STOPPED_FOR]: "" },
 };
 type RenewalChange = keyof typeof RENEWAL_CHANGES;
+
+/**
+ * How long a renewal change whose outcome is not known is followed: the day
+ * Stripe keeps its idempotency key, past which Stripe says to stop retrying.
+ */
+const UNSETTLED_SECONDS = 24 * 3600;
 
 /**
  * The change a yearly plan's renewal needs, given whether the account has
@@ -358,46 +367,59 @@ function renewalChange(yearly: Subscription, lifetime: boolean): RenewalChange |
 }
 
 /**
- * Sends a renewal change under its idempotency key (renewal-<change>-…).
- * "made", or "refused" by Stripe: either way nothing under the key is at
- * work any more, so what Stripe has now is all it did. "unknown" when no
- * answer came, or the key's first request is still at work (409) or Stripe
- * did not let this one in (429): the change may yet happen, so it is sent
- * again under the same key before anything else is done.
+ * Sends a renewal change under its idempotency key (renewal-<change>-…),
+ * which it also leaves in the plan's metadata. "made"; "refused" by Stripe,
+ * so it did nothing; "indeterminate" on a server error, which Stripe answers
+ * the key with again, though the change may still take effect; "unknown"
+ * when no answer came, or the key's first request is still at work (409),
+ * or Stripe did not let this one in (429).
  */
-async function sendRenewalChange(subscriptionId: string, key: string): Promise<"made" | "refused" | "unknown"> {
-  const change: RenewalChange = key.startsWith("renewal-stop-") ? "stop" : "resume";
+async function sendRenewalChange(subscriptionId: string, key: string): Promise<"made" | "refused" | "indeterminate" | "unknown"> {
+  const { cancel_at_period_end, ...metadata } = RENEWAL_CHANGES[key.startsWith("renewal-stop-") ? "stop" : "resume"];
   try {
-    await stripe("POST", `subscriptions/${path(subscriptionId)}`, RENEWAL_CHANGES[change], { idempotencyKey: key });
+    await stripe("POST", `subscriptions/${path(subscriptionId)}`, { cancel_at_period_end, metadata: { ...metadata, [RENEWAL_CHANGE]: key } }, { idempotencyKey: key });
     return "made";
   } catch (error) {
-    if (error instanceof StripeError && error.status !== 409 && error.status !== 429) return "refused";
-    console.error("yearly plan renewal change not answered yet", subscriptionId, error);
-    return "unknown";
+    if (error instanceof StripeError && error.status !== 409 && error.status !== 429 && error.status < 500) return "refused";
+    console.error("yearly plan renewal change not settled yet", subscriptionId, error);
+    return error instanceof StripeError && error.status >= 500 ? "indeterminate" : "unknown";
   }
 }
 
 /**
- * Sets a yearly plan's renewal from what the account has now. A change
- * sent before whose answer was lost is first sent again under its key,
- * until Stripe says what it did, so no change still on its way can undo
- * this one; each change is noted under its key before it is sent.
+ * Sets a yearly plan's renewal from what the account has now. Changes sent
+ * before whose outcome is not known are first sent again under their keys:
+ * one still on its way (no answer, or 409) holds everything up; one Stripe
+ * answers for is settled, as is one the plan shows took effect, or one a
+ * day old. Until each is settled the work is left to be done again, hourly
+ * and whenever Stripe tells of the plan, since a change that takes effect
+ * late can undo a later one. Each change is noted before it is sent.
  */
 async function syncRenewal(id: string, work: PendingWork, subscriptionId: string): Promise<Outcome> {
-  if (work.write) {
-    if ((await sendRenewalChange(subscriptionId, work.write)) === "unknown") return "retry";
-    if (!(await noteWrite(env.DB, id, work, null))) return "retry";
+  const now = clock();
+  let unsettled: RenewalWrite[] = [];
+  for (const write of work.writes) {
+    if (write.at <= now - UNSETTLED_SECONDS) {
+      console.error("yearly plan renewal change never settled", subscriptionId, write.key);
+      continue;
+    }
+    const answer = await sendRenewalChange(subscriptionId, write.key);
+    if (answer === "unknown") return "retry";
+    if (answer === "indeterminate") unsettled.push(write);
   }
+  const yearly = await stripe<Subscription>("GET", `subscriptions/${path(subscriptionId)}`);
+  unsettled = unsettled.filter((write) => yearly.metadata?.[RENEWAL_CHANGE] !== write.key);
+  if (unsettled.length !== work.writes.length && !(await noteWrites(env.DB, id, work, unsettled))) return "retry";
   const { running } = await billingOf(env.DB, work.userId);
-  const lifetime = running.some((purchase) => purchase.product === "pro_life");
-  const change = renewalChange(await stripe<Subscription>("GET", `subscriptions/${path(subscriptionId)}`), lifetime);
-  if (!change) return "done";
-  const key = `renewal-${change}-${work.lease}`;
-  if (!(await noteWrite(env.DB, id, work, key))) return "retry";
-  const sent = await sendRenewalChange(subscriptionId, key);
-  if (sent === "unknown") return "retry";
-  if (!(await noteWrite(env.DB, id, work, null))) return "retry";
-  return sent === "made" ? "done" : "retry";
+  const change = renewalChange(yearly, running.some((purchase) => purchase.product === "pro_life"));
+  if (change) {
+    const write = { key: `renewal-${change}-${work.lease}`, at: now };
+    if (!(await noteWrites(env.DB, id, work, [...unsettled, write]))) return "retry";
+    const answer = await sendRenewalChange(subscriptionId, write.key);
+    if (answer === "unknown" || answer === "indeterminate") return "retry";
+    if (!(await noteWrites(env.DB, id, work, unsettled)) || answer === "refused") return "retry";
+  }
+  return unsettled.length > 0 ? "retry" : "done";
 }
 
 const clock = () => Math.floor(Date.now() / 1000);

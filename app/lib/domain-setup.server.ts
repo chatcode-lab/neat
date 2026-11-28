@@ -9,6 +9,7 @@ import {
   domainOf,
   domainsToCheck,
   dropDomain,
+  type DomainCheck,
   forgetHeldHostname,
   hostnameDeleted,
   letGoOfHostname,
@@ -146,7 +147,8 @@ export type DomainJson = ReturnType<typeof domainJson>;
  * the owner checks it (`manual`).
  */
 export async function checkDomain(record: DomainRecord, now: number, entitled: boolean, manual = false): Promise<void> {
-  const save = (changes: Parameters<typeof saveDomainCheck>[3]) => saveDomainCheck(env.DB, record.siteId, record.code, { checkedAt: now, ...changes });
+  // Each save applies to the claim as this check found it: the same code, naming the same hostname.
+  const save = (changes: DomainCheck) => saveDomainCheck(env.DB, record, { checkedAt: now, ...changes });
   if (record.kind === "route") {
     await save({});
     return;
@@ -169,14 +171,15 @@ export async function checkDomain(record: DomainRecord, now: number, entitled: b
       await save({ ...changes, cfId: null });
       return;
     }
-    await letGoOfHostname(env.DB, record.siteId, record.code, { cfId: record.cfId, name: record.hostname }, changes);
+    await letGoOfHostname(env.DB, { ...record, cfId: record.cfId }, changes);
     await releaseStale([record.cfId]);
   };
   /** Something that worked has stopped: a week later it is let go. */
-  const lose = async (why: string, changes: Parameters<typeof saveDomainCheck>[3] = {}) => {
+  const lose = async (why: string, changes: DomainCheck = {}) => {
     const since = record.lostAt ?? now;
-    if (since <= now - LOST_SECONDS) await letGo(why);
-    else await save({ ...changes, lostAt: since });
+    if (since > now - LOST_SECONDS) return save({ ...changes, lostAt: since });
+    await letGo(why);
+    return undefined;
   };
   if (!entitled) {
     if (record.status === "active" || record.cfId) await letGo("Own domains are not in this account's plan any more.");
@@ -217,15 +220,15 @@ export async function checkDomain(record: DomainRecord, now: number, entitled: b
     if (hostname.status === "active" && hostname.ssl === "active") {
       saved = await save({ ...made, status: "active", error: null, verifiedAt: record.verifiedAt ?? now, lostAt: null });
     } else if (record.status === "active") {
-      await lose("Cloudflare stopped serving the domain for a week, so it was let go. Check its DNS records, then connect it again.", made);
+      saved = await lose("Cloudflare stopped serving the domain for a week, so it was let go. Check its DNS records, then connect it again.", made);
     } else if (registeredAt <= now - LOST_SECONDS) {
       await letGo("Cloudflare saw no request for the domain reach neat.link within a week, so it was let go. Check its CNAME record, then check again.", true);
     } else {
       saved = await save({ ...made, error: null });
     }
-    // Disconnected or replaced while Cloudflare made it: nothing names the
-    // hostname now, so it would stay billed. A newer claim on the same name
-    // that already holds it keeps it.
+    // Disconnected, replaced, or given another hostname by a newer check
+    // while Cloudflare made or found this one: nothing may name it now, so
+    // it would stay billed. A claim that holds it keeps it.
     if (saved === "gone") {
       await queueStaleHostname(env.DB, hostname.id, record.hostname, now);
       await releaseStale([hostname.id]);

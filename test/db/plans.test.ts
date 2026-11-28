@@ -517,10 +517,11 @@ describe("plans and payments", () => {
   /**
    * A yearly plan at Stripe: whether it renews, and what neat.link turned
    * that off for. `during` runs while the next update is on its way, before
-   * Stripe makes it; `fail` fails the next update; `lose` loses the next
-   * update's answer, and Stripe makes it only at `land()`. An update's
-   * idempotency key is answered as Stripe does: its first answer again, or
-   * 409 while its first request is still at work.
+   * Stripe makes it; `fail` fails the next update with a server error;
+   * `lose` loses the next update's answer ("timeout"), or answers it with a
+   * server error ("error"), and Stripe makes it only at `land()`. An
+   * update's idempotency key is answered as Stripe does: its first answer
+   * again, or 409 while its first request is still at work.
    */
   function yearlyPlan(id: string, start: { cancel_at_period_end?: boolean; status?: string } = {}) {
     const plan = {
@@ -530,7 +531,7 @@ describe("plans and payments", () => {
       updates: [] as string[],
       during: null as (() => Promise<void>) | null,
       fail: false,
-      lose: false,
+      lose: false as false | "timeout" | "error",
       land: null as (() => void) | null,
     };
     const answers = new Map<string, { status: number; body: unknown }>();
@@ -550,30 +551,36 @@ describe("plans and payments", () => {
         if (key) answers.set(key, { status, body });
         return Response.json(body, { status });
       };
+      const serverError = { error: { message: "Try again" } };
       if (plan.fail) {
         plan.fail = false;
-        return answer(500, { error: { message: "Try again" } });
+        return answer(500, serverError);
       }
       const make = () => {
         const form = new URLSearchParams(init.body);
         plan.cancel_at_period_end = form.get("cancel_at_period_end") === "true";
         plan.updates.push(form.get("cancel_at_period_end")!);
-        const stoppedFor = form.get("metadata[stopped_for]");
-        if (stoppedFor) plan.metadata.stopped_for = stoppedFor;
-        else if (stoppedFor === "") delete plan.metadata.stopped_for;
-        return answer(200, current());
+        for (const [field, value] of form) {
+          const name = /^metadata\[(\w+)\]$/.exec(field)?.[1];
+          if (name && value) plan.metadata[name] = value;
+          else if (name) delete plan.metadata[name];
+        }
+        return current();
       };
-      if (plan.lose) {
+      const lost = plan.lose;
+      if (lost) {
         plan.lose = false;
-        atWork = key;
+        atWork = lost === "timeout" ? key : null;
         plan.land = () => {
           atWork = null;
           plan.land = null;
-          make();
+          const made = make();
+          if (key && lost === "timeout") answers.set(key, { status: 200, body: made });
         };
-        throw new TypeError("Network connection lost.");
+        if (lost === "timeout") throw new TypeError("Network connection lost.");
+        return answer(500, serverError);
       }
-      return make();
+      return answer(200, make());
     });
     return plan;
   }
@@ -592,6 +599,12 @@ describe("plans and payments", () => {
     expect((await stripeWebhook({ request: new Request(`${ORIGIN}/stripe/webhook`, { method: "POST", headers, body }) } as never)).status).toBe(200);
   }
   const renewalWorkLeft = () => env.DB.prepare(`SELECT pending FROM purchases WHERE id = 'cs_year'`).first("pending");
+  /** A day on: renewal changes whose outcome was never known are no longer followed. */
+  async function aDayLater() {
+    const noted = await env.DB.prepare(`SELECT pending_writes FROM purchases WHERE id = 'cs_year'`).first<string | null>("pending_writes");
+    const writes = (JSON.parse(noted ?? "[]") as Array<{ key: string; at: number }>).map((write) => ({ ...write, at: write.at - 24 * 3600 }));
+    await env.DB.prepare(`UPDATE purchases SET pending_writes = ?1 WHERE id = 'cs_year'`).bind(JSON.stringify(writes)).run();
+  }
   async function subscriptionUpdated(id: string) {
     const body = JSON.stringify({ id: `evt_${id}_${sent.length}`, type: "customer.subscription.updated", data: { object: { id } } });
     const headers = { "Stripe-Signature": await signStripePayload(body, env.STRIPE_WEBHOOK_SECRET, NOW) };
@@ -608,10 +621,15 @@ describe("plans and payments", () => {
     expect(await renewalWorkLeft()).toBe("sync_renewal");
     // Refunded before the retry: the yearly plan is the account's Pro again.
     await refunded("pi_cs_life");
-    expect(await renewalWorkLeft()).toBeNull();
     await finishPendingPurchases(NOW + 3600);
     expect(plan.updates).toEqual([]);
     expect(plan.cancel_at_period_end).toBe(false);
+    // The stop Stripe failed might still take effect: the plan is checked until a day has passed.
+    expect(await renewalWorkLeft()).toBe("sync_renewal");
+    await aDayLater();
+    await finishPendingPurchases(NOW + 7200);
+    expect(await renewalWorkLeft()).toBeNull();
+    expect(plan.updates).toEqual([]);
     expect((await billingOf(env.DB, "ada")).running.map((purchase) => purchase.id)).toEqual(["cs_year"]);
   });
 
@@ -655,7 +673,12 @@ describe("plans and payments", () => {
     expect(plan.cancel_at_period_end).toBe(true);
     // That one taken back too: the plan renews.
     await refunded("pi_cs_again");
-    expect(plan).toMatchObject({ cancel_at_period_end: false, metadata: {} });
+    expect(plan.cancel_at_period_end).toBe(false);
+    expect(plan.metadata.stopped_for).toBeUndefined();
+    // The change Stripe failed is followed for a day, in case it takes effect after all.
+    expect(await renewalWorkLeft()).toBe("sync_renewal");
+    await aDayLater();
+    await finishPendingPurchases(NOW + 3600);
     expect(await renewalWorkLeft()).toBeNull();
   });
 
@@ -693,7 +716,7 @@ describe("plans and payments", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await fulfilCheckout(lifetime("cs_life"), NOW)).toBe(true);
     // Refunded: letting the plan renew is sent, but its answer is lost, and Stripe makes it only later.
-    plan.lose = true;
+    plan.lose = "timeout";
     await refunded("pi_cs_life");
     expect(plan.cancel_at_period_end).toBe(true);
     // Pro for life is bought again meanwhile: stopping the plan waits for Stripe to answer for that change.
@@ -702,6 +725,30 @@ describe("plans and payments", () => {
     plan.land!();
     expect(plan.cancel_at_period_end).toBe(false);
     await finishPendingPurchases(NOW + 3600);
+    expect(plan.updates).toEqual(["true", "false", "true"]);
+    expect(plan).toMatchObject({ cancel_at_period_end: true, metadata: { stopped_for: "pro_life" } });
+    expect(await renewalWorkLeft()).toBeNull();
+  });
+
+  it("keeps following a change Stripe answered with a server error, should it take effect after all", async () => {
+    await user("ada");
+    await hasYearly();
+    const plan = yearlyPlan("sub_9");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await fulfilCheckout(lifetime("cs_life"), NOW)).toBe(true);
+    // Refunded: Stripe answers letting the plan renew with a server error, and makes the change only later.
+    plan.lose = "error";
+    await refunded("pi_cs_life");
+    expect(plan.cancel_at_period_end).toBe(true);
+    // Pro for life is bought again: the plan is already stopped, but the work is kept.
+    expect(await fulfilCheckout(lifetime("cs_again"), NOW)).toBe(true);
+    expect(await renewalWorkLeft()).toBe("sync_renewal");
+    await finishPendingPurchases(NOW + 3600);
+    expect(plan.updates).toEqual(["true"]);
+    plan.land!();
+    expect(plan.cancel_at_period_end).toBe(false);
+    // The hourly run finds the change took effect, and stops the plan again.
+    await finishPendingPurchases(NOW + 7200);
     expect(plan.updates).toEqual(["true", "false", "true"]);
     expect(plan).toMatchObject({ cancel_at_period_end: true, metadata: { stopped_for: "pro_life" } });
     expect(await renewalWorkLeft()).toBeNull();
@@ -1244,6 +1291,41 @@ describe("own domains", () => {
         expect(meanwhile).toBeNull();
         expect(await domainOf(env.DB, siteId)).toMatchObject({ cfId: null, status: "pending" });
         expect(deletedAtCloudflare()).toEqual(["ch_1"]);
+        expect(await env.DB.prepare(`SELECT count(*) AS left FROM stale_hostnames WHERE deleted_at IS NULL`).first("left")).toBe(0);
+      },
+    );
+  });
+
+  it("keep the hostname a newer check gave a claim, whatever a check that started before it finds", async () => {
+    const token = await user("ada");
+    await api(token, "POST", "sites", { handle: "adapage", published: true });
+    await grant("ada", "domains");
+    const siteId = (await siteByHandle(env.DB, "adapage"))!.id;
+    dns["ada-lovelace.com"] = godaddy;
+    dns["www.ada-lovelace.com"] = {};
+    const served = (id: string) => Response.json({ success: true, result: { id, status: "active", ssl: { status: "active" } } });
+    await withSaas(
+      (url) => served(url.pathname.split("/").pop()!),
+      async () => {
+        await api(token, "PUT", "sites/adapage/domain", { hostname: "www.ada-lovelace.com" });
+        const code = (await domainOf(env.DB, siteId))!.code;
+        dns["www.ada-lovelace.com"] = { CNAME: [`${code}.${env.DOMAIN_TARGET}.`] };
+        const newerCheckGives = (cfId: string) => env.DB.prepare(`UPDATE domains SET cf_id = ?2 WHERE site_id = ?1`).bind(siteId, cfId).run();
+        await env.DB.prepare(`UPDATE domains SET status = 'active', cf_id = 'ch_1' WHERE site_id = ?1`).bind(siteId).run();
+
+        // A check that found ch_1 lets it go (the plan ended), after a newer one replaced it with ch_2.
+        const letsGo = (await domainOf(env.DB, siteId))!;
+        await newerCheckGives("ch_2");
+        await checkDomain(letsGo, NOW, false);
+        expect((await domainOf(env.DB, siteId))!.cfId).toBe("ch_2");
+        expect(deletedAtCloudflare()).toEqual(["ch_1"]);
+
+        // A check that found ch_2 serving saves it, after a newer one replaced it with ch_3.
+        const saves = (await domainOf(env.DB, siteId))!;
+        await newerCheckGives("ch_3");
+        await checkDomain(saves, NOW, true, true);
+        expect((await domainOf(env.DB, siteId))!.cfId).toBe("ch_3");
+        expect(deletedAtCloudflare()).toEqual(["ch_1", "ch_2"]);
         expect(await env.DB.prepare(`SELECT count(*) AS left FROM stale_hostnames WHERE deleted_at IS NULL`).first("left")).toBe(0);
       },
     );

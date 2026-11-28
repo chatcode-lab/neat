@@ -174,8 +174,14 @@ export interface PendingWork {
   rev: number;
   userId: string;
   subscriptionId: string | null;
-  /** The idempotency key of a renewal change sent to Stripe whose answer is not known yet. */
-  write: string | null;
+  /** Renewal changes sent to Stripe whose outcome is not known yet. */
+  writes: RenewalWrite[];
+}
+
+/** A renewal change sent to Stripe: its idempotency key, and when it was sent. */
+export interface RenewalWrite {
+  key: string;
+  at: number;
 }
 
 /**
@@ -189,22 +195,25 @@ export async function takePending(db: D1Database, id: string, now: number): Prom
     .prepare(
       `UPDATE purchases SET pending_at = ?2 + ${PENDING_LEASE_SECONDS}, pending_lease = ?3
        WHERE id = ?1 AND ${OPEN_WORK} AND coalesce(pending_at, 0) <= ?2
-       RETURNING pending, pending_rev, user_id, subscription_id, pending_write`,
+       RETURNING pending, pending_rev, user_id, subscription_id, pending_writes`,
     )
     .bind(id, now, lease)
-    .first<{ pending: PendingWork["pending"]; pending_rev: number; user_id: string; subscription_id: string | null; pending_write: string | null }>();
-  return row
-    ? { pending: row.pending, lease, rev: row.pending_rev, userId: row.user_id, subscriptionId: row.subscription_id, write: row.pending_write }
-    : null;
+    .first<{ pending: PendingWork["pending"]; pending_rev: number; user_id: string; subscription_id: string | null; pending_writes: string | null }>();
+  if (!row) return null;
+  const writes = row.pending_writes ? (JSON.parse(row.pending_writes) as RenewalWrite[]) : [];
+  return { pending: row.pending, lease, rev: row.pending_rev, userId: row.user_id, subscriptionId: row.subscription_id, writes };
 }
 
 /**
- * Notes a renewal change about to be sent to Stripe under its idempotency
- * key, until its answer is known (null once it is). False when the request
- * no longer holds the work, which then is not its to do.
+ * Notes the renewal changes whose outcome is not known yet, one about to be
+ * sent included. False when the request no longer holds the work, which
+ * then is not its to do.
  */
-export async function noteWrite(db: D1Database, id: string, work: PendingWork, key: string | null): Promise<boolean> {
-  const result = await db.prepare(`UPDATE purchases SET pending_write = ?3 WHERE id = ?1 AND pending_lease = ?2`).bind(id, work.lease, key).run();
+export async function noteWrites(db: D1Database, id: string, work: PendingWork, writes: readonly RenewalWrite[]): Promise<boolean> {
+  const result = await db
+    .prepare(`UPDATE purchases SET pending_writes = ?3 WHERE id = ?1 AND pending_lease = ?2`)
+    .bind(id, work.lease, writes.length > 0 ? JSON.stringify(writes) : null)
+    .run();
   return result.meta.changes > 0;
 }
 

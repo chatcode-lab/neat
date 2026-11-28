@@ -31,15 +31,16 @@ CREATE TABLE purchases (
   -- under its pending_lease, so two do not do it at once, and one that must
   -- try again sets it to when it tried, behind work not tried since.
   -- pending_rev counts each time it was asked for, so a request that was
-  -- at it when it was asked again does it once more. pending_write is the
-  -- idempotency key of a renewal change sent to Stripe whose answer is not
-  -- known yet: it is sent again under that key, which Stripe answers with
-  -- what it did or that it is still at it, before anything else is done.
+  -- at it when it was asked again does it once more. pending_writes lists
+  -- the renewal changes sent to Stripe whose outcome is not known yet, as
+  -- [{"key": <idempotency key>, "at": <sent>}]: each is sent again under its
+  -- key, and kept until Stripe answers for it, the subscription shows it
+  -- took effect, or a day has passed; meanwhile the plan is checked again.
   pending TEXT CHECK (pending IN ('refund', 'sync_renewal', 'refund_failed')),
   pending_at INTEGER,
   pending_lease TEXT,
   pending_rev INTEGER NOT NULL DEFAULT 0,
-  pending_write TEXT CHECK (pending_write GLOB 'renewal-stop-*' OR pending_write GLOB 'renewal-resume-*')
+  pending_writes TEXT CHECK (json_valid(pending_writes))
 ) STRICT;
 CREATE INDEX purchases_pending ON purchases (pending_at) WHERE pending IS NOT NULL;
 CREATE INDEX purchases_user ON purchases (user_id);
