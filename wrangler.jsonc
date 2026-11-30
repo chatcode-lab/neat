@@ -162,7 +162,11 @@
 				{ "pattern": "borkasm.com/*", "zone_name": "borkasm.com" },
 				{ "pattern": "www.borkasm.com/*", "zone_name": "borkasm.com" },
 				{ "pattern": "tractor.fm/*", "zone_name": "tractor.fm" },
-				{ "pattern": "www.tractor.fm/*", "zone_name": "tractor.fm" }
+				{ "pattern": "www.tractor.fm/*", "zone_name": "tractor.fm" },
+				// Owners' domains: custom hostnames of neat.link's zone. A deploy
+				// removes the Worker's routes not listed here. media.neat.link and
+				// www.neat.link have no-Worker routes of their own, which it keeps.
+				{ "pattern": "*/*", "zone_name": "neat.link" }
 			],
 			"vars": {
 				"ENVIRONMENT": "production",

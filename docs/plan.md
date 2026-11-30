@@ -180,10 +180,12 @@ Cloudflare's resolver; a lookup that fails is "do not know", never "no".
   for life. Deleting a site lets its domain go first.
 - **Production setup**, once: enable Cloudflare for SaaS on the neat.link
   zone (needs a payment method); add proxied `AAAA byo 100::` and
-  `AAAA *.byo 100::`; set the fallback origin to `byo.neat.link`; add the
-  Worker route `*/*` on the zone with a no-Worker route for
-  `media.neat.link/*` (the Worker passes that host to the bucket anyway);
-  and a zone token with SSL and Certificates: Edit as `CF_API_TOKEN`.
+  `AAAA *.byo 100::`; set the fallback origin to `byo.neat.link`; add
+  no-Worker routes for `media.neat.link/*` (the Worker passes that host to
+  the bucket anyway) and `www.neat.link/*`, before the deploy that adds the
+  Worker route `*/*` (in `wrangler.jsonc`, since a deploy removes the
+  Worker's routes it does not list); and a zone token with SSL and
+  Certificates: Edit as `CF_API_TOKEN`.
 - Domain Connect (one-click setup at GoDaddy, IONOS, Cloudflare and others)
   comes next; then maybe Cloudflare's OAuth.
 
