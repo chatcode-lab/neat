@@ -1,4 +1,5 @@
 import { HANDLE_PATTERN, RESERVED_HANDLES } from "../handles";
+import type { PixelVendor } from "../pixels";
 import { buildSitePolicy } from "./csp";
 
 export interface SecurityHeaderOptions {
@@ -9,6 +10,8 @@ export interface SecurityHeaderOptions {
   indexable: boolean;
   /** The media bucket's own domain, when it has one. */
   mediaOrigin?: string;
+  /** Tracking pixels on this page, whose vendors the policy lets in. */
+  pixels?: readonly PixelVendor[];
 }
 
 /**
@@ -18,13 +21,14 @@ export interface SecurityHeaderOptions {
  */
 export function isFrameablePath(pathname: string): boolean {
   if (pathname === "/tg" || pathname === "/app" || pathname.startsWith("/app/")) return true;
-  const handle = /^\/([a-z0-9_]+)$/.exec(pathname)?.[1];
+  const handle = /^\/([a-z0-9_]+)(?:\/[a-z0-9-]+)?$/.exec(pathname)?.[1];
   return Boolean(handle && HANDLE_PATTERN.test(handle) && !RESERVED_HANDLES.has(handle));
 }
 
 /**
  * Applies the security baseline to a response. Every response gets the site
- * policy, replacing anything a route set itself.
+ * policy, replacing anything a route set itself, except a route may send no
+ * referrer at all (a private link, whose address must not travel on).
  */
 export function withSecurityHeaders(request: Request, response: Response, options: SecurityHeaderOptions): Response {
   const url = new URL(request.url);
@@ -35,13 +39,13 @@ export function withSecurityHeaders(request: Request, response: Response, option
 
   headers.set(
     "Content-Security-Policy",
-    buildSitePolicy({ nonce: options.nonce, dev: options.dev, mediaOrigin: options.mediaOrigin, frameable }),
+    buildSitePolicy({ nonce: options.nonce, dev: options.dev, mediaOrigin: options.mediaOrigin, frameable, pixels: options.pixels }),
   );
   // X-Frame-Options has no allow-list; where Telegram may frame, the policy's
   // frame-ancestors decides alone.
   if (!frameable) headers.set("X-Frame-Options", "DENY");
   headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (headers.get("Referrer-Policy") !== "no-referrer") headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("Permissions-Policy", "camera=(), geolocation=(), microphone=(), payment=()");
   if (url.protocol === "https:") headers.set("Strict-Transport-Security", "max-age=31536000");
   // Pages can carry the signed-in account's own data, so nothing is shared
